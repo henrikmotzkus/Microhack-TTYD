@@ -300,9 +300,7 @@ if (-not $fabricTenantReady) {
     Write-Warning "[shared] Fabric did not confirm the tenant within 10 minutes. Continuing; the capacity deployment will report the real cause."
 }
 
-# Fabric capacity admin members: only the deploying principal needs capacity-wide admin (VNet gateway
-# setup, etc.). Attendees only need their own workspace's Member role, granted per-attendee in
-# deploy-lab.ps1 - giving them capacity admin would let anyone pause/reconfigure the shared capacity.
+# Fabric capacity administrators include the deploying principal and every provisioned lab user.
 # Users must be UPNs (object IDs are rejected); a service principal uses its object ID.
 $fabricMemberList = [System.Collections.Generic.List[string]]::new()
 if ($account -as [guid]) {
@@ -311,6 +309,7 @@ if ($account -as [guid]) {
 else {
     $fabricMemberList.Add($account)       # deploying user's UPN
 }
+$labUsers | ForEach-Object { $fabricMemberList.Add($_.UserPrincipalName) }
 $fabricAdminMembers = @($fabricMemberList | Select-Object -Unique)
 $sqlPassword = New-MhhStablePassword -Purpose 'sql-admin' -Length 24 -ResourceGroupName $SharedResourceGroup
 Write-SharedTrace "Prepared $($fabricAdminMembers.Count) Fabric capacity admin members. SQL admin password generated but not printed."
