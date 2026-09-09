@@ -237,7 +237,13 @@ if (-not $spObjectId) {
 if (-not $spObjectId) { throw "Could not resolve the deploying principal object id." }
 Write-SharedTrace "Deploying principal object id resolved: $spObjectId"
 
-# Resolve every attendee once; reused below for the SQL MI Entra admin and the Fabric gateway role assignments.
+Start-SharedStep "Resolve default lab group"
+$labGroup = Get-MhhDefaultLabGroup
+if (-not $labGroup -or -not $labGroup.ObjectId) { throw "Get-MhhDefaultLabGroup did not return a group with an ObjectId." }
+Write-SharedTrace "Default lab group resolved: $($labGroup.DisplayName) ($($labGroup.ObjectId))."
+
+# Resolve every attendee once; reused below for the SQL MI Entra admin and the shared user-data containers.
+# Fabric capacity/gateway admin access is granted to the whole group above instead of per attendee.
 Start-SharedStep "Resolve lab users"
 $labUsers = [System.Collections.Generic.List[object]]::new()
 foreach ($uid in ($AllowedEntraUserIds | Where-Object { $_ })) {
@@ -300,8 +306,9 @@ if (-not $fabricTenantReady) {
     Write-Warning "[shared] Fabric did not confirm the tenant within 10 minutes. Continuing; the capacity deployment will report the real cause."
 }
 
-# Fabric capacity administrators include the deploying principal and every provisioned lab user.
-# Users must be UPNs (object IDs are rejected); a service principal uses its object ID.
+# Fabric capacity administrators are the deploying principal plus the shared lab group (covers every
+# attendee without enumerating them). Users must be UPNs (object IDs are rejected); a service principal
+# uses its object ID; a group uses its ObjectId.
 $fabricMemberList = [System.Collections.Generic.List[string]]::new()
 if ($account -as [guid]) {
     $fabricMemberList.Add($spObjectId)   # deploying service principal
@@ -309,7 +316,7 @@ if ($account -as [guid]) {
 else {
     $fabricMemberList.Add($account)       # deploying user's UPN
 }
-$labUsers | ForEach-Object { $fabricMemberList.Add($_.UserPrincipalName) }
+$fabricMemberList.Add($labGroup.ObjectId)
 $fabricAdminMembers = @($fabricMemberList | Select-Object -Unique)
 $sqlPassword = New-MhhStablePassword -Purpose 'sql-admin' -Length 24 -ResourceGroupName $SharedResourceGroup
 Write-SharedTrace "Prepared $($fabricAdminMembers.Count) Fabric capacity admin members. SQL admin password generated but not printed."
@@ -574,20 +581,19 @@ if (-not $gateway) {
     }
 }
 Write-SharedTrace "Fabric gateway id: $($gateway.id)"
-# Attendees get Admin (not just ConnectionCreator) so they can restart the gateway themselves when it
-# goes to sleep or fails during the hack.
+# The lab group gets Admin (not just ConnectionCreator) so every attendee can restart the gateway
+# themselves when it goes to sleep or fails during the hack.
 $gatewayAssignments = @()
 try { $gatewayAssignments = @((Invoke-FabricApi -Method GET -Path "gateways/$($gateway.id)/roleAssignments").value) }
 catch { Write-Warning "[shared] Could not list existing gateway role assignments: $($_.Exception.Message)" }
 
-foreach ($uid in ($AllowedEntraUserIds | Where-Object { $_ })) {
-    try {
-        $existing = $gatewayAssignments | Where-Object { $_.principal.id -eq $uid } | Select-Object -First 1
-        if ($existing -and $existing.role -eq 'Admin') {
-            Write-SharedTrace "Gateway Admin already assigned to $uid."
-            continue
-        }
-        Start-SharedStep "Grant Fabric gateway Admin to $uid"
+try {
+    $existing = $gatewayAssignments | Where-Object { $_.principal.id -eq $labGroup.ObjectId } | Select-Object -First 1
+    if ($existing -and $existing.role -eq 'Admin') {
+        Write-SharedTrace "Gateway Admin already assigned to lab group $($labGroup.DisplayName)."
+    }
+    else {
+        Start-SharedStep "Grant Fabric gateway Admin to lab group $($labGroup.DisplayName)"
         if ($existing) {
             # Re-run over a lab that was provisioned with ConnectionCreator: upgrade in place, since a
             # second POST for the same principal is rejected.
@@ -597,20 +603,20 @@ foreach ($uid in ($AllowedEntraUserIds | Where-Object { $_ })) {
         }
         else {
             Invoke-FabricApi -Method POST -Path "gateways/$($gateway.id)/roleAssignments" -Body @{
-                principal = @{ id = $uid; type = 'User' }
+                principal = @{ id = $labGroup.ObjectId; type = 'Group' }
                 role      = 'Admin'
             } | Out-Null
         }
     }
-    catch {
-        Write-Warning "[shared] Gateway role assignment for $uid skipped: $($_.Exception.Message)"
-    }
+}
+catch {
+    Write-Warning "[shared] Gateway role assignment for lab group $($labGroup.DisplayName) skipped: $($_.Exception.Message)"
 }
 
 # ─────────────────────────────────────────────
 # 8. Shared credentials for every attendee's dashboard
 # ─────────────────────────────────────────────
-@{ HackboxCredential = @{ name = 'SQL MI Endpoint'; value = $publicFqdn; note = 'SSMS: connect with the SQL login below (port 3342)' } }
+@{ HackboxCredential = @{ name = 'SQL MI Endpoint'; value = $miFqdn; note = 'Fabric mirroring Server field: Fabric reaches this over the VNet gateway, so use the internal FQDN, not the public one' } }
 @{ HackboxCredential = @{ name = 'SQL Login'; value = $DemoSqlLogin; note = 'Shared SQL Managed Instance demo login' } }
 @{ HackboxCredential = @{ name = 'SQL Password'; value = $DemoSqlPassword; note = 'Shared SQL Managed Instance demo login password' } }
 @{ HackboxCredential = @{ name = 'User Data Storage DFS Endpoint'; value = $userDataStorageDfsEndpoint; note = 'ADLS Gen2 endpoint for the shared employee CSV storage account' } }
