@@ -242,8 +242,9 @@ $labGroup = Get-MhhDefaultLabGroup
 if (-not $labGroup -or -not $labGroup.ObjectId) { throw "Get-MhhDefaultLabGroup did not return a group with an ObjectId." }
 Write-SharedTrace "Default lab group resolved: $($labGroup.DisplayName) ($($labGroup.ObjectId))."
 
-# Resolve every attendee once; reused below for the SQL MI Entra admin and the shared user-data containers.
-# Fabric capacity/gateway admin access is granted to the whole group above instead of per attendee.
+# Resolve every attendee once; reused below for the SQL MI Entra admin, the Fabric capacity admin
+# list (per-user UPNs) and the shared user-data containers. Fabric gateway admin access is still
+# granted to the whole group (gateway role assignments accept a group principal).
 Start-SharedStep "Resolve lab users"
 $labUsers = [System.Collections.Generic.List[object]]::new()
 foreach ($uid in ($AllowedEntraUserIds | Where-Object { $_ })) {
@@ -306,9 +307,9 @@ if (-not $fabricTenantReady) {
     Write-Warning "[shared] Fabric did not confirm the tenant within 10 minutes. Continuing; the capacity deployment will report the real cause."
 }
 
-# Fabric capacity administrators are the deploying principal plus the shared lab group (covers every
-# attendee without enumerating them). Users must be UPNs (object IDs are rejected); a service principal
-# uses its object ID; a group uses its ObjectId.
+# Fabric capacity administrators must be existing users or service principals; groups are rejected
+# ("All provided principals must be existing, user or service principals"). So enumerate every attendee's
+# UPN individually instead of adding the shared lab group's ObjectId.
 $fabricMemberList = [System.Collections.Generic.List[string]]::new()
 if ($account -as [guid]) {
     $fabricMemberList.Add($spObjectId)   # deploying service principal
@@ -316,7 +317,7 @@ if ($account -as [guid]) {
 else {
     $fabricMemberList.Add($account)       # deploying user's UPN
 }
-$fabricMemberList.Add($labGroup.ObjectId)
+foreach ($labUser in $labUsers) { $fabricMemberList.Add($labUser.UserPrincipalName) }
 $fabricAdminMembers = @($fabricMemberList | Select-Object -Unique)
 $sqlPassword = New-MhhStablePassword -Purpose 'sql-admin' -Length 24 -ResourceGroupName $SharedResourceGroup
 Write-SharedTrace "Prepared $($fabricAdminMembers.Count) Fabric capacity admin members. SQL admin password generated but not printed."
